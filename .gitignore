@@ -1,0 +1,12 @@
+# PlatformIO build & cache directories
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# VS Code workspace & IntelliSense files
+.vscode/
+*.code-workspace
+
+# OS generated files
+.DS_Store
+Thumbs.db
