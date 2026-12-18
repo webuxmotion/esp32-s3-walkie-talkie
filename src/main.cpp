@@ -1,220 +1,396 @@
 #include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ArduinoJson.h>
 #include <ESP_I2S.h>
 #include <codec2.h>
+#include "web_ui.h"
 
-// Піни мікрофона ICS-43434
-#define MIC_WS   4
-#define MIC_SCK  5
-#define MIC_SD   6
 
-// Піни підсилювача MAX98357A
-#define SPK_LRC  15
+
+// ================= НАЛАШТУВАННЯ WI-FI =================
+// http://192.168.4.1
+const char *STA_SSID = "";
+const char *STA_PASS = "";
+
+const char *AP_SSID = "ESP32-WalkieTalkie";
+const char *AP_PASS = "12345678";
+
+// ================= ПІНИ ЗАЛІЗА =================
+#define MIC_WS 4
+#define MIC_SCK 5
+#define MIC_SD 6
+
+#define SPK_LRC 15
 #define SPK_BCLK 16
-#define SPK_DIN  17
+#define SPK_DIN 17
 
-// Зовнішня кнопка PTT (замикання на GND)
-#define PTT_PIN  1
+#define PTT_PIN 1
 
-// Параметри аудіо та таймінгів
-#define I2S_SAMPLE_RATE  16000  // Частота шини I2S (мікрофон і динамік)
-#define MAX_RECORD_SEC   10     // Ліміт запису: 10 секунд
-#define PLAYBACK_DELAY   1000   // Пауза перед відтворенням (мс)
-#define MIC_GAIN         2.5f   // Підсилення мікрофона перед кодуванням (для нормального рівня Codec2)
-#define SPK_VOLUME       1.3f  // Гучність відтворення на динамік
-#define CHUNK_SAMPLES    256
+// ================= КОНСТАНТИ АУДІО =================
+#define I2S_SAMPLE_RATE 16000
+#define MAX_RECORD_SEC 10
+#define CHUNK_SAMPLES 256
+#define WAVE_POINTS 120
 
-// Вибір режиму Codec2:
-// CODEC2_MODE_3200 (400 байт/с — найкраща розбірливість, чудово підходить для LoRa)
-// CODEC2_MODE_2400 (300 байт/с — баланс якості та дальності)
-// CODEC2_MODE_1600 (200 байт/с — максимальне стиснення)
-#define CODEC_MODE       CODEC2_MODE_3200
+// ================= ЖИВІ ПАРАМЕТРИ (ЗМІНЮЮТЬСЯ З WEB UI) =================
+volatile float cfgMicGain      = 1.8f;
+volatile float cfgSpkVolume    = 2.0f;
+volatile float cfgHpfAlpha     = 0.48f;
+volatile int   cfgPlayDelayMs  = 1000;
+volatile int   cfgCodecBitrate = 3200;
+bool codecNeedsReinit = false;
+volatile bool triggerReplay = false;
 
+// ================= СТАТИСТИКА ТА ТЕЛЕМЕТРІЯ =================
+String currentStatus = "READY";
+float lastDurationSec = 0.0f;
+int lastPeakLevel = 0;
+size_t lastRawBytes = 0;
+size_t lastCompBytes = 0;
+size_t lastFramesCount = 0;
+int lastBytesPerFrame = 8;
+float lastCompressionRatio = 0.0f;
+float lastBitrateBps = 0.0f;
+unsigned long lastEncodeMs = 0;
+int16_t waveHistory[WAVE_POINTS] = {0};
+
+#define LOG_LINES 18
+String logBuffer[LOG_LINES];
+int logIndex = 0;
+
+WebServer server(80);
 I2SClass micI2S;
 I2SClass spkI2S;
 struct CODEC2 *c2 = nullptr;
 
-// Буфери у PSRAM та глобальній пам'яті
 const size_t MAX_PCM16_SAMPLES = I2S_SAMPLE_RATE * MAX_RECORD_SEC;
-int16_t* rawPcm16Buffer = nullptr;
-uint8_t* compressedBuffer = nullptr;
+int16_t *rawPcm16Buffer = nullptr;
+uint8_t *compressedBuffer = nullptr;
 
 int32_t micRawBuffer[CHUNK_SAMPLES];
-int16_t frame8k[320];       // Максимальний розмір кадру (для 1600/1200 — 320, для 3200/2400 — 160)
+int16_t frame8k[320];
 int16_t outChunk16k[640];
 int16_t silence[CHUNK_SAMPLES] = {0};
 
-// Стан фільтра високих частот (прибирає DC offset та гул < 150 Гц)
 float hpPrevIn = 0.0f;
 float hpPrevOut = 0.0f;
 
-int16_t applyHighPassFilter(int16_t input) {
-  const float alpha = 0.94f; // Зріз ~150 Гц на частоті 16 кГц
+void addLog(const String &msg)
+{
+  Serial.println(msg);
+  logBuffer[logIndex] = msg;
+  logIndex = (logIndex + 1) % LOG_LINES;
+}
+
+int getCodec2ModeFromBitrate(int bps)
+{
+  if (bps == 1200)
+    return CODEC2_MODE_1200;
+  if (bps == 1600)
+    return CODEC2_MODE_1600;
+  if (bps == 2400)
+    return CODEC2_MODE_2400;
+  return CODEC2_MODE_3200;
+}
+
+void initCodec2()
+{
+  if (c2 != nullptr)
+  {
+    codec2_destroy(c2);
+    c2 = nullptr;
+  }
+  c2 = codec2_create(getCodec2ModeFromBitrate(cfgCodecBitrate));
+  if (c2 != nullptr)
+  {
+    lastBytesPerFrame = (codec2_bits_per_frame(c2) + 7) / 8;
+    addLog("[CODEC2] Режим " + String(cfgCodecBitrate) + " bps (" + String(lastBytesPerFrame) + " Б/кадр)");
+  }
+}
+
+int16_t applyHighPassFilter(int16_t input)
+{
+  float alpha = cfgHpfAlpha;
+  if (alpha <= 0.01f)
+    return input;
   float out = alpha * (hpPrevOut + (float)input - hpPrevIn);
   hpPrevIn = (float)input;
   hpPrevOut = out;
-
-  if (out > 32767.0f) return 32767;
-  if (out < -32768.0f) return -32768;
-  return (int16_t)out;
+  return (int16_t)constrain((int32_t)out, -32768, 32767);
 }
 
-void setup() {
+void setupWebServer()
+{
+  server.on("/", HTTP_GET, []()
+            { server.send_P(200, "text/html", INDEX_HTML); });
+
+  server.on("/api/config", HTTP_GET, []()
+            {
+    if (server.hasArg("mic"))   cfgMicGain = server.arg("mic").toFloat();
+    if (server.hasArg("spk"))   cfgSpkVolume = server.arg("spk").toFloat();
+    if (server.hasArg("hpf"))   cfgHpfAlpha = server.arg("hpf").toFloat();
+    if (server.hasArg("delay")) cfgPlayDelayMs = server.arg("delay").toInt();
+    if (server.hasArg("bitrate")) {
+      int newBr = server.arg("bitrate").toInt();
+      if (newBr != cfgCodecBitrate) {
+        cfgCodecBitrate = newBr;
+        codecNeedsReinit = true;
+      }
+    }
+    addLog("[CFG] MIC=" + String(cfgMicGain, 1) + " | SPK=" + String(cfgSpkVolume, 1) + " | HPF=" + String(cfgHpfAlpha, 2) + " | " + String(cfgCodecBitrate) + "bps");
+    server.send(200, "text/plain", "OK"); });
+
+  server.on("/api/replay", HTTP_GET, []()
+            {
+    if (lastFramesCount > 0) {
+      triggerReplay = true;
+      addLog("[WEB] Запит на повторне відтворення...");
+    }
+    server.send(200, "text/plain", "OK"); });
+
+  server.on("/api/state", HTTP_GET, []()
+            {
+    JsonDocument doc;
+    doc["status"] = currentStatus;
+    doc["rawBytes"] = lastRawBytes;
+    doc["duration"] = lastDurationSec;
+    doc["compBytes"] = lastCompBytes;
+    doc["frames"] = lastFramesCount;
+    doc["bpf"] = lastBytesPerFrame;
+    doc["ratio"] = lastCompressionRatio;
+    doc["loraRate"] = lastBitrateBps;
+    doc["encMs"] = lastEncodeMs;
+    doc["peak"] = lastPeakLevel;
+
+    doc["cfgMic"] = cfgMicGain;
+    doc["cfgSpk"] = cfgSpkVolume;
+    doc["cfgHpf"] = cfgHpfAlpha;
+    doc["cfgDelay"] = cfgPlayDelayMs;
+    doc["cfgBitrate"] = cfgCodecBitrate;
+
+    JsonArray waveArr = doc["wave"].to<JsonArray>();
+    for (int i = 0; i < WAVE_POINTS; i++) {
+      waveArr.add(waveHistory[i]);
+    }
+
+    JsonArray logsArr = doc["logs"].to<JsonArray>();
+    for (int i = 0; i < LOG_LINES; i++) {
+      int idx = (logIndex + i) % LOG_LINES;
+      if (logBuffer[idx].length() > 0) {
+        logsArr.add(logBuffer[idx]);
+      }
+    }
+
+    String jsonOut;
+    serializeJson(doc, jsonOut);
+    server.send(200, "application/json", jsonOut); });
+
+  server.begin();
+}
+
+void playDecodedAudio()
+{
+  if (lastFramesCount == 0 || c2 == nullptr)
+    return;
+
+  currentStatus = "PLAY";
+  addLog("[PLAY] Розшифровка Codec2 та відтворення...");
+
+  int nsam = codec2_samples_per_frame(c2);
+  int nbyte = lastBytesPerFrame;
+  int outSamples16k = nsam * 2;
+  float vol = cfgSpkVolume;
+
+  for (size_t f = 0; f < lastFramesCount; f++)
+  {
+    server.handleClient();
+    codec2_decode(c2, frame8k, &compressedBuffer[f * nbyte]);
+
+    for (int j = 0; j < nsam; j++)
+    {
+      int32_t s1 = (int32_t)(frame8k[j] * vol);
+      int16_t nextSample = (j + 1 < nsam) ? frame8k[j + 1] : frame8k[j];
+      int32_t s2 = (int32_t)(((int32_t)frame8k[j] + nextSample) / 2 * vol);
+
+      outChunk16k[j * 2] = constrain(s1, -32768, 32767);
+      outChunk16k[j * 2 + 1] = constrain(s2, -32768, 32767);
+    }
+
+    spkI2S.write((uint8_t *)outChunk16k, outSamples16k * sizeof(int16_t));
+  }
+
+  for (int i = 0; i < 4; i++)
+  {
+    spkI2S.write((uint8_t *)silence, sizeof(silence));
+  }
+
+  currentStatus = "READY";
+  addLog("[READY] Готово.");
+}
+
+void setup()
+{
   Serial.begin(115200);
   delay(500);
 
   pinMode(PTT_PIN, INPUT_PULLUP);
 
-  // Ініціалізація Codec2
-  c2 = codec2_create(CODEC_MODE);
-  if (c2 == nullptr) {
-    Serial.println("[ERROR] Не вдалося ініціалізувати Codec2!");
-    while (true) delay(1000);
+  initCodec2();
+
+  rawPcm16Buffer = (int16_t *)ps_malloc(MAX_PCM16_SAMPLES * sizeof(int16_t));
+  compressedBuffer = (uint8_t *)ps_malloc(32768);
+  if (rawPcm16Buffer == nullptr || compressedBuffer == nullptr)
+  {
+    Serial.println("[ERROR] Помилка виділення PSRAM!");
+    while (true)
+      delay(1000);
   }
 
-  // Виділення пам'яті в Octal PSRAM
-  rawPcm16Buffer = (int16_t*)ps_malloc(MAX_PCM16_SAMPLES * sizeof(int16_t));
-  compressedBuffer = (uint8_t*)ps_malloc(32768);
-  if (rawPcm16Buffer == nullptr || compressedBuffer == nullptr) {
-    Serial.println("[ERROR] Не вдалося виділити PSRAM!");
-    while (true) delay(1000);
-  }
-
-  // Налаштування мікрофона ICS-43434
   micI2S.setPins(MIC_SCK, MIC_WS, -1, MIC_SD);
-  if (!micI2S.begin(I2S_MODE_STD, I2S_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO, I2S_STD_SLOT_LEFT)) {
-    Serial.println("[ERROR] Помилка ініціалізації мікрофона I2S!");
-    while (true) delay(1000);
-  }
+  micI2S.begin(I2S_MODE_STD, I2S_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO, I2S_STD_SLOT_LEFT);
 
-  // Налаштування підсилювача MAX98357A
   spkI2S.setPins(SPK_BCLK, SPK_LRC, SPK_DIN, -1);
-  if (!spkI2S.begin(I2S_MODE_STD, I2S_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO, I2S_STD_SLOT_LEFT)) {
-    Serial.println("[ERROR] Помилка ініціалізації підсилювача I2S!");
-    while (true) delay(1000);
+  spkI2S.begin(I2S_MODE_STD, I2S_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO, I2S_STD_SLOT_LEFT);
+
+  if (strlen(STA_SSID) > 0)
+  {
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(STA_SSID, STA_PASS);
+    addLog("[WIFI] Підключення до " + String(STA_SSID) + "...");
+    int tries = 0;
+    while (WiFi.status() != WL_CONNECTED && tries++ < 20)
+      delay(500);
   }
 
-  int bytesPerFrame = (codec2_bits_per_frame(c2) + 7) / 8;
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    addLog("[WIFI] Підключено! Web UI: http://" + WiFi.localIP().toString());
+  }
+  else
+  {
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(AP_SSID, AP_PASS);
+    addLog("[WIFI] Точка доступу: " + String(AP_SSID) + " (пароль: " + String(AP_PASS) + ")");
+    addLog("[WIFI] Відкрийте в браузері: http://" + WiFi.softAPIP().toString());
+  }
 
-  Serial.println("==================================================");
-  Serial.printf("[READY] Тест Codec2 (3200 bps + HPF фільтр) готовий!\n");
-  Serial.printf("        Семплів у кадрі (8 кГц): %d\n", codec2_samples_per_frame(c2));
-  Serial.printf("        Розмір стисненого кадру: %d байт\n", bytesPerFrame);
-  Serial.println("        Натисніть і утримуйте кнопку PTT (GPIO 1)...");
-  Serial.println("==================================================");
+  setupWebServer();
+  addLog("[READY] Система готова. Натисніть кнопку PTT на GPIO 1...");
 }
 
-void loop() {
-  if (digitalRead(PTT_PIN) == LOW) {
-    delay(30);
-    if (digitalRead(PTT_PIN) != LOW) return;
+void loop()
+{
+  server.handleClient();
 
-    // Скидаємо фільтр перед новим записом
+  if (codecNeedsReinit)
+  {
+    codecNeedsReinit = false;
+    lastFramesCount = 0;
+    initCodec2();
+  }
+
+  if (triggerReplay)
+  {
+    triggerReplay = false;
+    playDecodedAudio();
+  }
+
+  if (digitalRead(PTT_PIN) == LOW)
+  {
+    delay(30);
+    if (digitalRead(PTT_PIN) != LOW)
+      return;
+
     hpPrevIn = 0.0f;
     hpPrevOut = 0.0f;
+    currentStatus = "REC";
+    addLog("[REC] Запис голосу...");
 
-    Serial.println("\n[REC] Запис голосу (ліміт 10 сек)...");
     size_t recordedSamples16k = 0;
     int16_t peakLevel = 0;
     unsigned long startTime = millis();
+    float gain = cfgMicGain;
 
-    // 1. ЗАПИС СИРОГО ЗВУКУ З МІКРОФОНА + ФІЛЬТРАЦІЯ DC OFFSET
     while (digitalRead(PTT_PIN) == LOW &&
            (millis() - startTime < MAX_RECORD_SEC * 1000UL) &&
-           recordedSamples16k < MAX_PCM16_SAMPLES) {
+           recordedSamples16k < MAX_PCM16_SAMPLES)
+    {
 
-      size_t bytesRead = micI2S.readBytes((char*)micRawBuffer, sizeof(micRawBuffer));
+      size_t bytesRead = micI2S.readBytes((char *)micRawBuffer, sizeof(micRawBuffer));
       int samplesRead = bytesRead / sizeof(int32_t);
 
-      for (int i = 0; i < samplesRead && recordedSamples16k < MAX_PCM16_SAMPLES; i++) {
-        // Зсув 24-бітного слова ICS-43434 до 16 біт
-        int32_t raw16 = micRawBuffer[i] >> 14;
-        if (raw16 > 32767) raw16 = 32767;
-        if (raw16 < -32768) raw16 = -32768;
-
-        // Спочатку прибираємо DC offset та інфразвук, потім підсилюємо
+      for (int i = 0; i < samplesRead && recordedSamples16k < MAX_PCM16_SAMPLES; i++)
+      {
+        int32_t raw16 = constrain(micRawBuffer[i] >> 14, -32768, 32767);
         int16_t filtered = applyHighPassFilter((int16_t)raw16);
-        int32_t boosted = (int32_t)(filtered * MIC_GAIN);
+        int16_t finalSample = (int16_t)constrain((int32_t)(filtered * gain), -32768, 32767);
 
-        if (boosted > 32767) boosted = 32767;
-        if (boosted < -32768) boosted = -32768;
-
-        int16_t finalSample = (int16_t)boosted;
-        if (abs(finalSample) > peakLevel) peakLevel = abs(finalSample);
-
+        if (abs(finalSample) > peakLevel)
+          peakLevel = abs(finalSample);
         rawPcm16Buffer[recordedSamples16k++] = finalSample;
       }
     }
 
-    float durationSec = (float)recordedSamples16k / I2S_SAMPLE_RATE;
-    size_t rawBytesSize = recordedSamples16k * sizeof(int16_t);
-    Serial.printf("[STOP] Запис завершено: %.2f сек | Піковий рівень сигналу: %d / 32767\n", durationSec, peakLevel);
+    lastDurationSec = (float)recordedSamples16k / I2S_SAMPLE_RATE;
+    lastRawBytes = recordedSamples16k * sizeof(int16_t);
+    lastPeakLevel = peakLevel;
 
-    // 2. КОДУВАННЯ (СТИСНЕННЯ) У CODEC2
-    Serial.println("[ENCODE] Стиснення голосу через Codec2...");
+    memset(waveHistory, 0, sizeof(waveHistory));
+    if (recordedSamples16k > 0)
+    {
+      size_t step = max((size_t)1, recordedSamples16k / WAVE_POINTS);
+      for (int p = 0; p < WAVE_POINTS; p++)
+      {
+        int16_t localMax = 0;
+        size_t sStart = p * step;
+        size_t sEnd = min(recordedSamples16k, sStart + step);
+        for (size_t k = sStart; k < sEnd; k++)
+        {
+          if (abs(rawPcm16Buffer[k]) > localMax)
+            localMax = abs(rawPcm16Buffer[k]);
+        }
+        waveHistory[p] = localMax;
+      }
+    }
+
+    addLog("[STOP] Запис: " + String(lastDurationSec, 2) + " с | Пік: " + String(peakLevel));
+
     unsigned long encodeStart = micros();
+    int nsam = codec2_samples_per_frame(c2);
+    int nbyte = lastBytesPerFrame;
 
-    int nsam = codec2_samples_per_frame(c2);               // 160 семплів (20 мс при 8 кГц) для 3200 bps
-    int nbyte = (codec2_bits_per_frame(c2) + 7) / 8;       // 8 байт на кадр при 3200 bps
+    lastCompBytes = 0;
+    lastFramesCount = 0;
 
-    size_t totalCompressedBytes = 0;
-    size_t totalFrames = 0;
-
-    for (size_t pos = 0; pos + (nsam * 2) <= recordedSamples16k; pos += (nsam * 2)) {
-      for (int j = 0; j < nsam; j++) {
+    for (size_t pos = 0; pos + (nsam * 2) <= recordedSamples16k; pos += (nsam * 2))
+    {
+      for (int j = 0; j < nsam; j++)
+      {
         int32_t avg = ((int32_t)rawPcm16Buffer[pos + j * 2] + rawPcm16Buffer[pos + j * 2 + 1]) / 2;
         frame8k[j] = (int16_t)avg;
       }
-
-      codec2_encode(c2, &compressedBuffer[totalCompressedBytes], frame8k);
-      totalCompressedBytes += nbyte;
-      totalFrames++;
+      codec2_encode(c2, &compressedBuffer[lastCompBytes], frame8k);
+      lastCompBytes += nbyte;
+      lastFramesCount++;
     }
-
-    unsigned long encodeTimeMs = (micros() - encodeStart) / 1000;
-    float compressionRatio = (totalCompressedBytes > 0) ? ((float)rawBytesSize / totalCompressedBytes) : 0;
-
-    Serial.println("---------------- СТАТИСТИКА СТИСНЕННЯ ----------------");
-    Serial.printf("  Сирий розмір (PCM 16 кГц):   %u байт\n", rawBytesSize);
-    Serial.printf("  Стиснений розмір (Codec2):   %u байт (%u кадрів по %d байт)\n", totalCompressedBytes, totalFrames, nbyte);
-    Serial.printf("  Ступінь стиснення:           у %.1f разів менше!\n", compressionRatio);
-    Serial.printf("  Потік для LoRa:              %.0f байт/с (3200 біт/с)\n", (float)totalCompressedBytes / durationSec);
-    Serial.printf("  Час кодування на ESP32-S3:   %lu мс\n", encodeTimeMs);
-    Serial.println("------------------------------------------------------");
-
-    // 3. ПАУЗА ПЕРЕД ВІДТВОРЕННЯМ
-    Serial.printf("[WAIT] Пауза %d мс перед декодуванням і відтворенням...\n", PLAYBACK_DELAY);
-    delay(PLAYBACK_DELAY);
-
-    // 4. ДЕКОДУВАННЯ ТА ВІДТВОРЕННЯ НА ДИНАМІК
-    Serial.println("[DECODE & PLAY] Розшифровка Codec2 та відтворення...");
-    int outSamples16k = nsam * 2; // 320 семплів 16 кГц на кадр
-
-    for (size_t f = 0; f < totalFrames; f++) {
-      codec2_decode(c2, frame8k, &compressedBuffer[f * nbyte]);
-
-      for (int j = 0; j < nsam; j++) {
-        int32_t s1 = (int32_t)(frame8k[j] * SPK_VOLUME);
-        int16_t nextSample = (j + 1 < nsam) ? frame8k[j + 1] : frame8k[j];
-        int32_t s2 = (int32_t)(((int32_t)frame8k[j] + nextSample) / 2 * SPK_VOLUME);
-
-        outChunk16k[j * 2] = constrain(s1, -32768, 32767);
-        outChunk16k[j * 2 + 1] = constrain(s2, -32768, 32767);
-      }
-
-      spkI2S.write((uint8_t*)outChunk16k, outSamples16k * sizeof(int16_t));
+    lastEncodeMs = (micros() - encodeStart) / 1000;
+    lastCompressionRatio = (lastCompBytes > 0) ? ((float)lastRawBytes / lastCompBytes) : 0.0f;
+    lastBitrateBps = (lastDurationSec > 0) ? ((float)lastCompBytes / lastDurationSec) : 0.0f;
+    addLog("[CODEC2] " + String(lastRawBytes) + " Б -> " + String(lastCompBytes) + " Б (" + String(lastCompressionRatio, 1) + "x, " + String(lastEncodeMs) + " мс)");
+    currentStatus = "WAIT";
+    unsigned long waitStart = millis();
+    while (millis() - waitStart < (unsigned long)cfgPlayDelayMs)
+    {
+      server.handleClient();
+      delay(10);
     }
-
-    // Очищення буфера підсилювача тишею
-    for (int i = 0; i < 4; i++) {
-      spkI2S.write((uint8_t*)silence, sizeof(silence));
-    }
-
-    while (digitalRead(PTT_PIN) == LOW) {
+    playDecodedAudio();
+    while (digitalRead(PTT_PIN) == LOW)
+    {
+      server.handleClient();
       delay(20);
     }
-
-    Serial.println("[READY] Готово. Очікую наступного натискання.");
   }
-
-  delay(10);
+  delay(5);
 }
