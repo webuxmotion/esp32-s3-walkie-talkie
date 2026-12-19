@@ -1,12 +1,13 @@
 #include <Arduino.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7789.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <ArduinoJson.h>
 #include <ESP_I2S.h>
 #include <codec2.h>
 #include "web_ui.h"
-
-
 
 // ================= НАЛАШТУВАННЯ WI-FI =================
 // http://192.168.4.1
@@ -27,6 +28,13 @@ const char *AP_PASS = "12345678";
 
 #define PTT_PIN 1
 
+// ================= ПІНИ ДИСПЛЕЯ 1.3" ST7789 (240x240) =================
+#define TFT_SCK 40
+#define TFT_MOSI 41
+#define TFT_RES 42
+#define TFT_DC 2
+#define TFT_BLK 14
+
 // ================= КОНСТАНТИ АУДІО =================
 #define I2S_SAMPLE_RATE 16000
 #define MAX_RECORD_SEC 10
@@ -34,16 +42,17 @@ const char *AP_PASS = "12345678";
 #define WAVE_POINTS 120
 
 // ================= ЖИВІ ПАРАМЕТРИ (ЗМІНЮЮТЬСЯ З WEB UI) =================
-volatile float cfgMicGain      = 1.8f;
-volatile float cfgSpkVolume    = 2.0f;
-volatile float cfgHpfAlpha     = 0.48f;
-volatile int   cfgPlayDelayMs  = 1000;
-volatile int   cfgCodecBitrate = 3200;
+volatile float cfgMicGain = 2.1f;
+volatile float cfgSpkVolume = 2.2f;
+volatile float cfgHpfAlpha = 0.74f;
+volatile int cfgPlayDelayMs = 1000;
+volatile int cfgCodecBitrate = 3200;
 bool codecNeedsReinit = false;
 volatile bool triggerReplay = false;
 
 // ================= СТАТИСТИКА ТА ТЕЛЕМЕТРІЯ =================
 String currentStatus = "READY";
+String ipAddressStr = "192.168.4.1";
 float lastDurationSec = 0.0f;
 int lastPeakLevel = 0;
 size_t lastRawBytes = 0;
@@ -58,6 +67,10 @@ int16_t waveHistory[WAVE_POINTS] = {0};
 #define LOG_LINES 18
 String logBuffer[LOG_LINES];
 int logIndex = 0;
+
+// Окремий контролер SPI для екрана (не заважає основному FSPI для майбутнього LoRa)
+SPIClass tftSPI(HSPI);
+Adafruit_ST7789 tft = Adafruit_ST7789(&tftSPI, -1, TFT_DC, TFT_RES);
 
 WebServer server(80);
 I2SClass micI2S;
@@ -81,6 +94,77 @@ void addLog(const String &msg)
   Serial.println(msg);
   logBuffer[logIndex] = msg;
   logIndex = (logIndex + 1) % LOG_LINES;
+}
+
+// ================= ОНОВЛЕННЯ ІНТЕРФЕЙСУ НА IPS-ЕКРАНІ =================
+void updateDisplay()
+{
+  // Верхня панель (бітрейт і IP-адреса)
+  tft.fillRect(0, 0, 240, 36, 0x10A2);
+  tft.setTextSize(2);
+  tft.setTextColor(ST77XX_CYAN);
+  tft.setCursor(8, 10);
+  tft.printf("C2:%d", cfgCodecBitrate);
+
+  tft.setTextSize(1);
+  tft.setTextColor(ST77XX_WHITE);
+  tft.setCursor(135, 14);
+  tft.print(ipAddressStr);
+
+  // Центральний індикатор статусу
+  uint16_t badgeColor = 0x05E0; // Зелений (READY)
+  uint16_t textColor = ST77XX_BLACK;
+  if (currentStatus == "REC")
+  {
+    badgeColor = ST77XX_RED;
+    textColor = ST77XX_WHITE;
+  }
+  if (currentStatus == "WAIT")
+  {
+    badgeColor = ST77XX_YELLOW;
+    textColor = ST77XX_BLACK;
+  }
+  if (currentStatus == "PLAY")
+  {
+    badgeColor = ST77XX_CYAN;
+    textColor = ST77XX_BLACK;
+  }
+
+  tft.fillRoundRect(16, 48, 208, 56, 10, badgeColor);
+  tft.setTextSize(3);
+  tft.setTextColor(textColor);
+  int16_t x1, y1;
+  uint16_t w, h;
+  tft.getTextBounds(currentStatus, 0, 0, &x1, &y1, &w, &h);
+  tft.setCursor((240 - w) / 2, 65);
+  tft.print(currentStatus);
+
+  // Нижня панель телеметрії
+  tft.fillRect(0, 114, 240, 126, ST77XX_BLACK);
+  tft.setTextSize(2);
+  tft.setTextColor(ST77XX_WHITE);
+  tft.setCursor(12, 120);
+  tft.printf("Time: %.2f s", lastDurationSec);
+
+  tft.setCursor(12, 146);
+  tft.setTextColor(0x07FF);
+  tft.printf("LoRa: %u B", lastCompBytes);
+
+  tft.setTextSize(1);
+  tft.setTextColor(0xBDF7);
+  tft.setCursor(12, 174);
+  tft.printf("MIC:%.1f  SPK:%.1f  HPF:%.2f", cfgMicGain, cfgSpkVolume, cfgHpfAlpha);
+
+  // Шкала пікового рівня мікрофона (VU-метр)
+  tft.drawRect(12, 196, 216, 22, ST77XX_WHITE);
+  int barW = map(constrain(lastPeakLevel, 0, 32767), 0, 32767, 0, 212);
+  uint16_t barCol = ST77XX_GREEN;
+  if (lastPeakLevel > 22000)
+    barCol = ST77XX_YELLOW;
+  if (lastPeakLevel > 30000)
+    barCol = ST77XX_RED;
+  if (barW > 0)
+    tft.fillRect(14, 198, barW, 18, barCol);
 }
 
 int getCodec2ModeFromBitrate(int bps)
@@ -139,6 +223,7 @@ void setupWebServer()
       }
     }
     addLog("[CFG] MIC=" + String(cfgMicGain, 1) + " | SPK=" + String(cfgSpkVolume, 1) + " | HPF=" + String(cfgHpfAlpha, 2) + " | " + String(cfgCodecBitrate) + "bps");
+    updateDisplay();
     server.send(200, "text/plain", "OK"); });
 
   server.on("/api/replay", HTTP_GET, []()
@@ -195,6 +280,7 @@ void playDecodedAudio()
     return;
 
   currentStatus = "PLAY";
+  updateDisplay();
   addLog("[PLAY] Розшифровка Codec2 та відтворення...");
 
   int nsam = codec2_samples_per_frame(c2);
@@ -226,6 +312,7 @@ void playDecodedAudio()
   }
 
   currentStatus = "READY";
+  updateDisplay();
   addLog("[READY] Готово.");
 }
 
@@ -235,6 +322,14 @@ void setup()
   delay(500);
 
   pinMode(PTT_PIN, INPUT_PULLUP);
+
+  // Ініціалізація 1.3" IPS-дисплея ST7789 (240x240, SPI_MODE3 без CS)
+  pinMode(TFT_BLK, OUTPUT);
+  digitalWrite(TFT_BLK, HIGH);
+  tftSPI.begin(TFT_SCK, -1, TFT_MOSI, -1);
+  tft.init(240, 240, SPI_MODE3);
+  tft.setRotation(0); // Якщо зображення перевернуте — змініть 0 на 1, 2 або 3
+  tft.fillScreen(ST77XX_BLACK);
 
   initCodec2();
 
@@ -265,77 +360,69 @@ void setup()
 
   if (WiFi.status() == WL_CONNECTED)
   {
-    addLog("[WIFI] Підключено! Web UI: http://" + WiFi.localIP().toString());
+    ipAddressStr = WiFi.localIP().toString();
+    addLog("[WIFI] Підключено! Web UI: http://" + ipAddressStr);
   }
   else
   {
     WiFi.mode(WIFI_AP);
     WiFi.softAP(AP_SSID, AP_PASS);
+    ipAddressStr = WiFi.softAPIP().toString();
     addLog("[WIFI] Точка доступу: " + String(AP_SSID) + " (пароль: " + String(AP_PASS) + ")");
-    addLog("[WIFI] Відкрийте в браузері: http://" + WiFi.softAPIP().toString());
+    addLog("[WIFI] Відкрийте в браузері: http://" + ipAddressStr);
   }
-
   setupWebServer();
+  updateDisplay();
   addLog("[READY] Система готова. Натисніть кнопку PTT на GPIO 1...");
 }
-
 void loop()
 {
   server.handleClient();
-
   if (codecNeedsReinit)
   {
     codecNeedsReinit = false;
     lastFramesCount = 0;
     initCodec2();
+    updateDisplay();
   }
-
   if (triggerReplay)
   {
     triggerReplay = false;
     playDecodedAudio();
   }
-
   if (digitalRead(PTT_PIN) == LOW)
   {
     delay(30);
     if (digitalRead(PTT_PIN) != LOW)
       return;
-
     hpPrevIn = 0.0f;
     hpPrevOut = 0.0f;
     currentStatus = "REC";
+    updateDisplay();
     addLog("[REC] Запис голосу...");
-
     size_t recordedSamples16k = 0;
     int16_t peakLevel = 0;
     unsigned long startTime = millis();
     float gain = cfgMicGain;
-
     while (digitalRead(PTT_PIN) == LOW &&
            (millis() - startTime < MAX_RECORD_SEC * 1000UL) &&
            recordedSamples16k < MAX_PCM16_SAMPLES)
     {
-
       size_t bytesRead = micI2S.readBytes((char *)micRawBuffer, sizeof(micRawBuffer));
       int samplesRead = bytesRead / sizeof(int32_t);
-
       for (int i = 0; i < samplesRead && recordedSamples16k < MAX_PCM16_SAMPLES; i++)
       {
         int32_t raw16 = constrain(micRawBuffer[i] >> 14, -32768, 32767);
         int16_t filtered = applyHighPassFilter((int16_t)raw16);
         int16_t finalSample = (int16_t)constrain((int32_t)(filtered * gain), -32768, 32767);
-
         if (abs(finalSample) > peakLevel)
           peakLevel = abs(finalSample);
         rawPcm16Buffer[recordedSamples16k++] = finalSample;
       }
     }
-
     lastDurationSec = (float)recordedSamples16k / I2S_SAMPLE_RATE;
     lastRawBytes = recordedSamples16k * sizeof(int16_t);
     lastPeakLevel = peakLevel;
-
     memset(waveHistory, 0, sizeof(waveHistory));
     if (recordedSamples16k > 0)
     {
@@ -353,16 +440,12 @@ void loop()
         waveHistory[p] = localMax;
       }
     }
-
     addLog("[STOP] Запис: " + String(lastDurationSec, 2) + " с | Пік: " + String(peakLevel));
-
     unsigned long encodeStart = micros();
     int nsam = codec2_samples_per_frame(c2);
     int nbyte = lastBytesPerFrame;
-
     lastCompBytes = 0;
     lastFramesCount = 0;
-
     for (size_t pos = 0; pos + (nsam * 2) <= recordedSamples16k; pos += (nsam * 2))
     {
       for (int j = 0; j < nsam; j++)
@@ -379,6 +462,7 @@ void loop()
     lastBitrateBps = (lastDurationSec > 0) ? ((float)lastCompBytes / lastDurationSec) : 0.0f;
     addLog("[CODEC2] " + String(lastRawBytes) + " Б -> " + String(lastCompBytes) + " Б (" + String(lastCompressionRatio, 1) + "x, " + String(lastEncodeMs) + " мс)");
     currentStatus = "WAIT";
+    updateDisplay();
     unsigned long waitStart = millis();
     while (millis() - waitStart < (unsigned long)cfgPlayDelayMs)
     {
