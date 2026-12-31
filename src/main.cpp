@@ -32,7 +32,7 @@
 #define BAT_ADC_PIN 10
 // Базове значення для двох резисторів по 40 кОм: (40 + 40) / 40 = 2.0f
 // За потреби відкалібруй: 2.0f * (V_mult / V_esp)
-#define BAT_DIVIDER_RATIO 2.0f
+#define BAT_DIVIDER_RATIO 2.058f
 #define BAT_LOW_VOLTAGE 3.4f
 
 // ================= КОНСТАНТИ АУДІО ТА АРХІВУ =================
