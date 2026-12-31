@@ -42,16 +42,17 @@
 #define MAX_MESSAGES 10
 #define MAX_COMP_BYTES 4096 // Макс. розмір 1 стисненого запису (10с @ 3200bps = 4000 Б)
 
-// ================= КОЛЬОРИ ТЕМИ (DARK PLUM / ROSE / BLUSH / PEARL) =================
-#define COL_BG 0x1042          // Глибокий темно-сливовий фон
-#define COL_PANEL 0x28A4       // Темна ягідна панель
-#define COL_ROW_SEL 0x48E7     // Виділений рядок (насичена слива)
-#define COL_BORDER 0x79AB      // Контур пилової троянди
-#define COL_GRAY_TEXT 0xD578   // Ніжний пудрово-рожевий текст
-#define COL_WHITE 0xFFBF       // Теплий перлово-білий
-#define COL_PINK 0xFB56        // Яскравий рожевий акцент (#FF69B4)
-#define COL_BLUSH 0xFDBB       // Світлий пастельно-рожевий (#FFB6DB)
-#define COL_PINK_DARK 0x60C7   // Темно-малиновий фон при редагуванні
+// ================= КОЛЬОРИ ТЕМИ (LIGHT PASTEL PINK / BERRY / ROSE) =================
+#define COL_BG 0xFF3D          // Ніжний світло-рожевий фон (#FFE4EE)
+#define COL_PANEL 0xFF9E       // Світла перлово-рожева панель (#FFF2F7)
+#define COL_ROW_SEL 0xFE3B     // Виділений рядок / капсула (#FFC6DC)
+#define COL_BORDER 0xE4B6      // Контур пилової троянди (#E494B6)
+#define COL_GRAY_TEXT 0x8A4C   // Приглушений сливовий текст (#884866)
+#define COL_WHITE 0x40A5       // Темно-ягідний основний текст (#40142C)
+#define COL_PINK 0xE190        // Насичений малиново-рожевий акцент (#E03080)
+#define COL_BLUSH 0xB10C       // Глибокий трояндовий акцент (#B22062)
+#define COL_PINK_DARK 0xFD79   // Активний пастельно-рожевий при редагуванні (#FFACCE)
+#define COL_PURE_WHITE 0xFFFF  // Чистий білий для тексту на яскравих кнопках
 
 // ================= КОНФІГУРАЦІЯ LOVYANGFX =================
 class LGFX : public lgfx::LGFX_Device
@@ -322,8 +323,8 @@ void drawHeaderBattery()
 {
   bool lowBat = (batteryVoltage < BAT_LOW_VOLTAGE);
   uint16_t pillBg = lowBat ? COL_PINK : COL_ROW_SEL;
-  uint16_t pillBorder = lowBat ? COL_WHITE : COL_PINK;
-  uint16_t textCol = lowBat ? COL_BG : COL_WHITE;
+  uint16_t pillBorder = lowBat ? COL_BLUSH : COL_PINK;
+  uint16_t textCol = lowBat ? COL_PURE_WHITE : COL_WHITE;
 
   canvas.fillRoundRect(156, 6, 76, 22, 11, pillBg);
   canvas.drawRoundRect(156, 6, 76, 22, 11, pillBorder);
@@ -370,16 +371,16 @@ void drawHomeScreen()
   if (radioStatus == "REC")
   {
     boxBg = COL_PINK;
-    boxBorder = COL_WHITE;
-    statusTextCol = COL_BG;
-    waveCol = COL_BG;
+    boxBorder = COL_BLUSH;
+    statusTextCol = COL_PURE_WHITE;
+    waveCol = COL_PINK_DARK;
   }
   else if (radioStatus == "PLAY")
   {
     boxBg = COL_BLUSH;
-    boxBorder = COL_WHITE;
-    statusTextCol = COL_BG;
-    waveCol = COL_PANEL;
+    boxBorder = COL_PINK;
+    statusTextCol = COL_PURE_WHITE;
+    waveCol = COL_ROW_SEL;
   }
   else if (radioStatus == "WAIT")
   {
@@ -441,7 +442,7 @@ void drawHomeScreen()
     canvas.setTextDatum(TL_DATUM);
   }
 
-  // Сегментований рожево-перловий VU-метр (16 капсул)
+  // Сегментований пастельно-малиновий VU-метр (16 капсул)
   const int segments = 16;
   int litSegments = map(constrain(lastPeakLevel, 0, 32767), 0, 32767, 0, segments);
   for (int i = 0; i < segments; i++)
@@ -451,11 +452,11 @@ void drawHomeScreen()
     if (i < litSegments)
     {
       if (i >= 13)
-        segCol = COL_WHITE;
+        segCol = COL_BLUSH;
       else if (i >= 8)
         segCol = COL_PINK;
       else
-        segCol = COL_BLUSH;
+        segCol = COL_PINK_DARK;
     }
     canvas.fillRoundRect(sx, 166, 10, 18, 3, segCol);
     if (i >= litSegments)
