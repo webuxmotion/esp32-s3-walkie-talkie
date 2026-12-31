@@ -2,6 +2,7 @@
 #include <LovyanGFX.hpp>
 #include <ESP_I2S.h>
 #include <codec2.h>
+#include <math.h>
 
 // ================= ПІНИ АУДІО (I2S) =================
 #define MIC_WS 4
@@ -27,10 +28,18 @@
 #define TFT_DC 2
 #define TFT_BLK 14
 
+// ================= ВИМІРЮВАННЯ НАПРУГИ (ADC1_CH9) =================
+#define BAT_ADC_PIN 10
+// Базове значення для двох резисторів по 40 кОм: (40 + 40) / 40 = 2.0f
+// За потреби відкалібруй: 2.0f * (V_mult / V_esp)
+#define BAT_DIVIDER_RATIO 2.0f
+#define BAT_LOW_VOLTAGE 3.4f
+
 // ================= КОНСТАНТИ АУДІО ТА АРХІВУ =================
 #define I2S_SAMPLE_RATE 16000
 #define MAX_RECORD_SEC 10
 #define CHUNK_SAMPLES 256
+#define MAX_FRAME_8K 320
 #define MAX_MESSAGES 10
 #define MAX_COMP_BYTES 4096 // Макс. розмір 1 стисненого запису (10с @ 3200bps = 4000 Б)
 
@@ -127,6 +136,9 @@ RadioProfile profiles[3] = {
 int currentProfileIdx = 0;
 int cfgBrightnessPct = 80; // 10..100%
 
+float batteryVoltage = 0.0f;
+unsigned long lastBatReadMs = 0;
+
 // ================= ІСТОРІЯ ПОВІДОМЛЕНЬ (10 СЛОТІВ) =================
 struct VoiceMsg
 {
@@ -185,8 +197,8 @@ const size_t MAX_PCM16_SAMPLES = I2S_SAMPLE_RATE * MAX_RECORD_SEC;
 int16_t *rawPcm16Buffer = nullptr;
 
 int32_t micRawBuffer[CHUNK_SAMPLES];
-int16_t frame8k[320];
-int16_t outChunk16k[640];
+int16_t frame8k[MAX_FRAME_8K];
+int16_t outChunk16k[MAX_FRAME_8K * 2];
 int16_t silence[CHUNK_SAMPLES] = {0};
 
 float hpPrevIn = 0.0f;
@@ -200,6 +212,27 @@ void applyBrightness()
 {
   uint8_t pwm = map(constrain(cfgBrightnessPct, 10, 100), 10, 100, 25, 255);
   tft.setBrightness(pwm);
+}
+
+void updateBatteryVoltage(bool force = false)
+{
+  unsigned long now = millis();
+  if (!force && (now - lastBatReadMs < 2000))
+    return;
+  lastBatReadMs = now;
+
+  uint32_t mvSum = 0;
+  for (int i = 0; i < 16; i++)
+  {
+    mvSum += analogReadMilliVolts(BAT_ADC_PIN);
+  }
+  float pinVoltage = (mvSum / 16.0f) / 1000.0f;
+  float measured = pinVoltage * BAT_DIVIDER_RATIO;
+
+  if (batteryVoltage < 0.1f)
+    batteryVoltage = measured;
+  else
+    batteryVoltage = batteryVoltage * 0.7f + measured * 0.3f;
 }
 
 int getCodec2ModeFromBitrate(int bps)
@@ -355,9 +388,10 @@ void drawHomeScreen()
   }
 
   canvas.setTextSize(1);
-  canvas.setTextColor(COL_GRAY_TEXT);
+  canvas.setTextColor(batteryVoltage < BAT_LOW_VOLTAGE ? COL_YELLOW : COL_GRAY_TEXT);
   canvas.setCursor(14, 158);
-  canvas.printf("MIC:%.1fx  SPK:%.1fx  BL:%d%%", prof.micGain, prof.spkVol, cfgBrightnessPct);
+  canvas.printf("MIC:%.1fx SPK:%.1fx BL:%d%% %.2fV",
+                prof.micGain, prof.spkVol, cfgBrightnessPct, batteryVoltage);
 
   // VU-метр (Сіра рамка + жовта шкала)
   canvas.drawRect(14, 174, 212, 18, COL_BORDER);
@@ -381,6 +415,7 @@ void drawHomeScreen()
   canvas.setCursor(142, 224);
   canvas.print("[4] Settings");
 }
+
 void drawMessagesScreen()
 {
   canvas.fillScreen(COL_BG);
@@ -400,7 +435,6 @@ void drawMessagesScreen()
   }
   else
   {
-    // Коригуємо прокрутку
     if (selectedMsgIdx < msgScrollOffset)
       msgScrollOffset = selectedMsgIdx;
     if (selectedMsgIdx >= msgScrollOffset + VISIBLE_MENU_ROWS)
@@ -441,6 +475,7 @@ void drawMessagesScreen()
   canvas.setCursor(8, 222);
   canvas.print("[1/3] Select  [2] Back  [4] Play");
 }
+
 void drawMenuScreen()
 {
   canvas.fillScreen(COL_BG);
@@ -515,6 +550,7 @@ void drawMenuScreen()
     canvas.print("[1/3] Move   [2] Back   [4] Edit");
   }
 }
+
 void updateDisplay()
 {
   if (currentScreen == SCREEN_HOME)
@@ -531,6 +567,7 @@ void updateDisplay()
   }
   canvas.pushSprite(0, 0);
 }
+
 // ================= ЗМІНА ПАРАМЕТРІВ =================
 void changeMenuValue(int dir)
 {
@@ -573,6 +610,7 @@ void changeMenuValue(int dir)
     break;
   }
 }
+
 // ================= ВІДТВОРЕННЯ ЗВУКУ =================
 void playMessageByIndex(int msgIdx)
 {
@@ -610,6 +648,7 @@ void playMessageByIndex(int msgIdx)
   radioStatus = "READY";
   updateDisplay();
 }
+
 // ================= ЗАПИС ЗВУКУ (PTT) =================
 void handlePttRecording()
 {
@@ -657,6 +696,7 @@ void handlePttRecording()
   }
   lastBtnTime = millis();
 }
+
 // ================= SETUP =================
 void setup()
 {
@@ -665,6 +705,11 @@ void setup()
   pinMode(BTN_BACK, INPUT_PULLUP);
   pinMode(BTN_DOWN, INPUT_PULLUP);
   pinMode(BTN_OK, INPUT_PULLUP);
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
+  updateBatteryVoltage(true);
+
   tft.init();
   tft.setRotation(2); // Орієнтація дисплея (180°)
   applyBrightness();
@@ -698,9 +743,17 @@ void setup()
   spkI2S.begin(I2S_MODE_STD, I2S_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO, I2S_STD_SLOT_LEFT);
   updateDisplay();
 }
+
 // ================= LOOP =================
 void loop()
 {
+  float prevBat = batteryVoltage;
+  updateBatteryVoltage();
+  if (currentScreen == SCREEN_HOME && fabsf(batteryVoltage - prevBat) >= 0.02f)
+  {
+    updateDisplay();
+  }
+
   unsigned long now = millis();
   // На головному екрані Кнопка 2 (BTN_BACK) працює як PTT
   if (currentScreen == SCREEN_HOME && digitalRead(BTN_BACK) == LOW)
@@ -797,7 +850,7 @@ void loop()
         }
         else if (okPressed || backPressed)
         {
-          while (digitalRead(BTN_BACK) == LOW)
+          while (digitalRead(BTN_BACK) == LOW || digitalRead(BTN_OK) == LOW)
             delay(10);
           lastBtnTime = millis();
           currentScreen = SCREEN_MENU;
