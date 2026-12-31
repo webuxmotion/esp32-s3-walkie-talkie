@@ -30,8 +30,7 @@
 
 // ================= ВИМІРЮВАННЯ НАПРУГИ (ADC1_CH9) =================
 #define BAT_ADC_PIN 10
-// Базове значення для двох резисторів по 40 кОм: (40 + 40) / 40 = 2.0f
-// За потреби відкалібруй: 2.0f * (V_mult / V_esp)
+// Відкалібровано для двох резисторів по 40 кОм: 2.0f * (3.92 / 3.81) = 2.058f
 #define BAT_DIVIDER_RATIO 2.058f
 #define BAT_LOW_VOLTAGE 3.4f
 
@@ -390,8 +389,8 @@ void drawHomeScreen()
   canvas.setTextSize(1);
   canvas.setTextColor(batteryVoltage < BAT_LOW_VOLTAGE ? COL_YELLOW : COL_GRAY_TEXT);
   canvas.setCursor(14, 158);
-  canvas.printf("MIC:%.1fx SPK:%.1fx BL:%d%% %.2fV",
-                prof.micGain, prof.spkVol, cfgBrightnessPct, batteryVoltage);
+  canvas.printf("MIC:%.1fx  SPK:%.1fx  %.2fV",
+                prof.micGain, prof.spkVol, batteryVoltage);
 
   // VU-метр (Сіра рамка + жовта шкала)
   canvas.drawRect(14, 174, 212, 18, COL_BORDER);
