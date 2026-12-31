@@ -42,15 +42,16 @@
 #define MAX_MESSAGES 10
 #define MAX_COMP_BYTES 4096 // Макс. розмір 1 стисненого запису (10с @ 3200bps = 4000 Б)
 
-// ================= КОЛЬОРИ ТЕМИ (DARK / GRAY / WHITE / YELLOW) =================
-#define COL_BG 0x0000          // Чорний фон
-#define COL_PANEL 0x18E3       // Темно-сіра панель
-#define COL_ROW_SEL 0x3186     // Сірий фон виділеного рядка
-#define COL_BORDER 0x4208      // Сіра рамка
-#define COL_GRAY_TEXT 0x9CD3   // Світло-сірий текст
-#define COL_WHITE 0xFFFF       // Білий
-#define COL_YELLOW 0xFFE0      // Яскраво-жовтий акцент
-#define COL_YELLOW_DARK 0x4200 // Темно-жовтий фон при редагуванні
+// ================= КОЛЬОРИ ТЕМИ (DARK PLUM / ROSE / BLUSH / PEARL) =================
+#define COL_BG 0x1042          // Глибокий темно-сливовий фон
+#define COL_PANEL 0x28A4       // Темна ягідна панель
+#define COL_ROW_SEL 0x48E7     // Виділений рядок (насичена слива)
+#define COL_BORDER 0x79AB      // Контур пилової троянди
+#define COL_GRAY_TEXT 0xD578   // Ніжний пудрово-рожевий текст
+#define COL_WHITE 0xFFBF       // Теплий перлово-білий
+#define COL_PINK 0xFB56        // Яскравий рожевий акцент (#FF69B4)
+#define COL_BLUSH 0xFDBB       // Світлий пастельно-рожевий (#FFB6DB)
+#define COL_PINK_DARK 0x60C7   // Темно-малиновий фон при редагуванні
 
 // ================= КОНФІГУРАЦІЯ LOVYANGFX =================
 class LGFX : public lgfx::LGFX_Device
@@ -274,7 +275,6 @@ void storeNewMessage(int16_t *pcmSamples, size_t sampleCount)
   if (sampleCount == 0)
     return;
 
-  // Зберігаємо вказівник на найстаріший буфер (останній слот) для повторного використання
   uint8_t *recycledPtr = msgHistory[MAX_MESSAGES - 1].data;
 
   for (int i = MAX_MESSAGES - 1; i > 0; i--)
@@ -318,113 +318,176 @@ void storeNewMessage(int16_t *pcmSamples, size_t sampleCount)
 }
 
 // ================= ВІДМАЛЬОВКА ЕКРАНІВ =================
+void drawHeaderBattery()
+{
+  bool lowBat = (batteryVoltage < BAT_LOW_VOLTAGE);
+  uint16_t pillBg = lowBat ? COL_PINK : COL_ROW_SEL;
+  uint16_t pillBorder = lowBat ? COL_WHITE : COL_PINK;
+  uint16_t textCol = lowBat ? COL_BG : COL_WHITE;
+
+  canvas.fillRoundRect(156, 6, 76, 22, 11, pillBg);
+  canvas.drawRoundRect(156, 6, 76, 22, 11, pillBorder);
+
+  char batStr[12];
+  snprintf(batStr, sizeof(batStr), "%.2fV", batteryVoltage);
+  canvas.setTextDatum(MC_DATUM);
+  canvas.setTextSize(1);
+  canvas.setTextColor(textCol);
+  canvas.drawString(batStr, 194, 17);
+  canvas.setTextDatum(TL_DATUM);
+}
+
 void drawHomeScreen()
 {
   canvas.fillScreen(COL_BG);
   RadioProfile &prof = profiles[currentProfileIdx];
 
-  // Верхня шапка (Профіль та бітрейт)
+  // Верхня шапка: профіль + напруга АКБ у капсулі
   canvas.fillRect(0, 0, 240, 34, COL_PANEL);
-  canvas.drawFastHLine(0, 34, 240, COL_BORDER);
-  canvas.setTextSize(2);
-  canvas.setTextColor(COL_YELLOW);
-  canvas.setCursor(10, 9);
-  canvas.print(prof.name);
+  canvas.drawFastHLine(0, 34, 240, COL_PINK);
 
-  canvas.setTextColor(COL_WHITE);
-  canvas.setCursor(125, 9);
-  canvas.printf("%d bps", prof.bitrate);
+  canvas.fillRoundRect(8, 6, 86, 22, 11, COL_ROW_SEL);
+  canvas.drawRoundRect(8, 6, 86, 22, 11, COL_BORDER);
+  canvas.setTextDatum(MC_DATUM);
+  canvas.setTextSize(1);
+  canvas.setTextColor(COL_BLUSH);
+  canvas.drawString(prof.name, 51, 17);
 
-  // Центральний індикатор статусу
+  char bpsStr[12];
+  snprintf(bpsStr, sizeof(bpsStr), "%dbps", prof.bitrate);
+  canvas.setTextColor(COL_GRAY_TEXT);
+  canvas.drawString(bpsStr, 125, 17);
+  canvas.setTextDatum(TL_DATUM);
+
+  drawHeaderBattery();
+
+  // Центральна картка статусу з декоративними звуковими хвилями
   uint16_t boxBg = COL_PANEL;
-  uint16_t boxBorder = COL_BORDER;
+  uint16_t boxBorder = COL_PINK;
   uint16_t statusTextCol = COL_WHITE;
+  uint16_t waveCol = COL_BORDER;
 
   if (radioStatus == "REC")
   {
-    boxBg = COL_YELLOW;
+    boxBg = COL_PINK;
     boxBorder = COL_WHITE;
     statusTextCol = COL_BG;
+    waveCol = COL_BG;
   }
   else if (radioStatus == "PLAY")
   {
-    boxBg = COL_WHITE;
-    boxBorder = COL_YELLOW;
+    boxBg = COL_BLUSH;
+    boxBorder = COL_WHITE;
     statusTextCol = COL_BG;
+    waveCol = COL_PANEL;
   }
   else if (radioStatus == "WAIT")
   {
     boxBg = COL_ROW_SEL;
-    boxBorder = COL_YELLOW;
-    statusTextCol = COL_YELLOW;
+    boxBorder = COL_BLUSH;
+    statusTextCol = COL_BLUSH;
+    waveCol = COL_PINK;
   }
 
-  canvas.fillRoundRect(16, 44, 208, 52, 8, boxBg);
-  canvas.drawRoundRect(16, 44, 208, 52, 8, boxBorder);
+  canvas.fillRoundRect(14, 44, 212, 54, 16, boxBg);
+  canvas.drawRoundRect(14, 44, 212, 54, 16, boxBorder);
+
+  // Симетричні риски-хвилі зліва та справа від тексту статусу
+  const int barHeights[3] = {10, 22, 14};
+  for (int i = 0; i < 3; i++)
+  {
+    int h = barHeights[i];
+    int y = 71 - h / 2;
+    canvas.fillRoundRect(26 + i * 7, y, 4, h, 2, waveCol);
+    canvas.fillRoundRect(210 - i * 7, y, 4, h, 2, waveCol);
+  }
+
   canvas.setTextDatum(MC_DATUM);
   canvas.setTextSize(3);
   canvas.setTextColor(statusTextCol);
-  canvas.drawString(radioStatus, 120, 70);
+  canvas.drawString(radioStatus, 120, 72);
   canvas.setTextDatum(TL_DATUM);
 
-  // Інформація про останній запис
-  canvas.setTextSize(2);
+  // Картка останнього запису
+  canvas.fillRoundRect(14, 106, 212, 46, 12, COL_PANEL);
+  canvas.drawRoundRect(14, 106, 212, 46, 12, COL_BORDER);
   if (msgCount > 0)
   {
+    canvas.setTextSize(2);
     canvas.setTextColor(COL_WHITE);
-    canvas.setCursor(14, 108);
-    canvas.printf("#%lu  %.1fs", msgHistory[0].id, msgHistory[0].durationSec);
+    canvas.setCursor(26, 114);
+    canvas.printf("#%lu", msgHistory[0].id);
 
-    canvas.setTextColor(COL_YELLOW);
-    canvas.setCursor(14, 132);
-    canvas.printf("LoRa: %u B", msgHistory[0].compBytes);
+    canvas.setTextColor(COL_BLUSH);
+    canvas.setCursor(86, 114);
+    canvas.printf("%.1fs", msgHistory[0].durationSec);
+
+    canvas.setTextSize(1);
+    canvas.setTextColor(COL_PINK);
+    canvas.setCursor(26, 136);
+    canvas.printf("PACKET: %u B  |  MIC %.1fx  SPK %.1fx",
+                  msgHistory[0].compBytes, prof.micGain, prof.spkVol);
   }
   else
   {
+    canvas.setTextDatum(MC_DATUM);
+    canvas.setTextSize(1);
     canvas.setTextColor(COL_GRAY_TEXT);
-    canvas.setCursor(14, 118);
-    canvas.print("No messages yet");
+    canvas.drawString("HOLD [2] PTT TO RECORD", 120, 122);
+    canvas.setTextColor(COL_PINK);
+    char gainBuf[32];
+    snprintf(gainBuf, sizeof(gainBuf), "MIC %.1fx  |  SPK %.1fx", prof.micGain, prof.spkVol);
+    canvas.drawString(gainBuf, 120, 138);
+    canvas.setTextDatum(TL_DATUM);
   }
 
-  canvas.setTextSize(1);
-  canvas.setTextColor(batteryVoltage < BAT_LOW_VOLTAGE ? COL_YELLOW : COL_GRAY_TEXT);
-  canvas.setCursor(14, 158);
-  canvas.printf("MIC:%.1fx  SPK:%.1fx  %.2fV",
-                prof.micGain, prof.spkVol, batteryVoltage);
-
-  // VU-метр (Сіра рамка + жовта шкала)
-  canvas.drawRect(14, 174, 212, 18, COL_BORDER);
-  int barW = map(constrain(lastPeakLevel, 0, 32767), 0, 32767, 0, 208);
-  if (barW > 0)
+  // Сегментований рожево-перловий VU-метр (16 капсул)
+  const int segments = 16;
+  int litSegments = map(constrain(lastPeakLevel, 0, 32767), 0, 32767, 0, segments);
+  for (int i = 0; i < segments; i++)
   {
-    canvas.fillRect(16, 176, barW, 14, (lastPeakLevel > 29000) ? COL_WHITE : COL_YELLOW);
+    int sx = 14 + i * 13 + 2;
+    uint16_t segCol = COL_PANEL;
+    if (i < litSegments)
+    {
+      if (i >= 13)
+        segCol = COL_WHITE;
+      else if (i >= 8)
+        segCol = COL_PINK;
+      else
+        segCol = COL_BLUSH;
+    }
+    canvas.fillRoundRect(sx, 166, 10, 18, 3, segCol);
+    if (i >= litSegments)
+      canvas.drawRoundRect(sx, 166, 10, 18, 3, COL_BORDER);
   }
 
   // Нижня панель навігації
-  canvas.fillRect(0, 204, 240, 36, COL_PANEL);
-  canvas.drawFastHLine(0, 204, 240, COL_BORDER);
+  canvas.fillRect(0, 200, 240, 40, COL_PANEL);
+  canvas.drawFastHLine(0, 200, 240, COL_BORDER);
   canvas.setTextSize(1);
   canvas.setTextColor(COL_GRAY_TEXT);
-  canvas.setCursor(8, 210);
+  canvas.setCursor(10, 208);
   canvas.printf("[1/3] History (%d)", msgCount);
-  canvas.setTextColor(COL_YELLOW);
-  canvas.setCursor(142, 210);
+  canvas.setTextColor(COL_PINK);
+  canvas.setCursor(138, 208);
   canvas.print("[2] PTT (Hold)");
-  canvas.setTextColor(COL_WHITE);
-  canvas.setCursor(142, 224);
+  canvas.setTextColor(COL_BLUSH);
+  canvas.setCursor(138, 224);
   canvas.print("[4] Settings");
 }
 
 void drawMessagesScreen()
 {
   canvas.fillScreen(COL_BG);
-  // Шапка
   canvas.fillRect(0, 0, 240, 34, COL_PANEL);
-  canvas.drawFastHLine(0, 34, 240, COL_BORDER);
+  canvas.drawFastHLine(0, 34, 240, COL_PINK);
   canvas.setTextSize(2);
-  canvas.setTextColor(COL_YELLOW);
+  canvas.setTextColor(COL_BLUSH);
   canvas.setCursor(10, 9);
-  canvas.printf("HISTORY (%d/%d)", msgCount, MAX_MESSAGES);
+  canvas.printf("HISTORY %d/%d", msgCount, MAX_MESSAGES);
+  drawHeaderBattery();
+
   if (msgCount == 0)
   {
     canvas.setTextDatum(MC_DATUM);
@@ -450,23 +513,22 @@ void drawMessagesScreen()
       bool isSel = (idx == selectedMsgIdx);
       if (isSel)
       {
-        canvas.fillRoundRect(6, yPos - 4, 228, 26, 4, COL_ROW_SEL);
-        canvas.drawRoundRect(6, yPos - 4, 228, 26, 4, COL_YELLOW);
-        canvas.setTextColor(COL_YELLOW);
-        canvas.setCursor(10, yPos + 1);
+        canvas.fillRoundRect(6, yPos - 4, 228, 26, 9, COL_ROW_SEL);
+        canvas.drawRoundRect(6, yPos - 4, 228, 26, 9, COL_PINK);
+        canvas.setTextColor(COL_PINK);
+        canvas.setCursor(12, yPos + 1);
         canvas.print(">");
       }
       canvas.setTextColor(isSel ? COL_WHITE : COL_GRAY_TEXT);
-      canvas.setCursor(26, yPos + 1);
+      canvas.setCursor(28, yPos + 1);
       canvas.printf("#%lu", msgHistory[idx].id);
-      canvas.setCursor(82, yPos + 1);
+      canvas.setCursor(84, yPos + 1);
       canvas.printf("%.1fs", msgHistory[idx].durationSec);
-      canvas.setTextColor(isSel ? COL_YELLOW : COL_GRAY_TEXT);
-      canvas.setCursor(152, yPos + 1);
+      canvas.setTextColor(isSel ? COL_BLUSH : COL_GRAY_TEXT);
+      canvas.setCursor(154, yPos + 1);
       canvas.printf("%d", msgHistory[idx].bitrate);
     }
   }
-  // Підвал
   canvas.fillRect(0, 212, 240, 28, COL_PANEL);
   canvas.drawFastHLine(0, 212, 240, COL_BORDER);
   canvas.setTextSize(1);
@@ -479,13 +541,14 @@ void drawMenuScreen()
 {
   canvas.fillScreen(COL_BG);
   RadioProfile &prof = profiles[currentProfileIdx];
-  // Шапка
   canvas.fillRect(0, 0, 240, 34, COL_PANEL);
-  canvas.drawFastHLine(0, 34, 240, COL_BORDER);
+  canvas.drawFastHLine(0, 34, 240, COL_PINK);
   canvas.setTextSize(2);
-  canvas.setTextColor(currentScreen == SCREEN_EDIT ? COL_YELLOW : COL_WHITE);
+  canvas.setTextColor(currentScreen == SCREEN_EDIT ? COL_PINK : COL_WHITE);
   canvas.setCursor(10, 9);
-  canvas.print(currentScreen == SCREEN_EDIT ? "EDIT PARAM" : "SETTINGS");
+  canvas.print(currentScreen == SCREEN_EDIT ? "EDIT" : "SETTINGS");
+  drawHeaderBattery();
+
   const char *labels[MENU_COUNT] = {
       "Profile:",
       "Codec2:",
@@ -518,27 +581,26 @@ void drawMenuScreen()
     bool isSel = (idx == selectedMenu);
     if (isSel)
     {
-      uint16_t bg = (currentScreen == SCREEN_EDIT) ? COL_YELLOW_DARK : COL_ROW_SEL;
-      canvas.fillRoundRect(6, yPos - 4, 228, 26, 4, bg);
-      canvas.drawRoundRect(6, yPos - 4, 228, 26, 4, COL_YELLOW);
-      canvas.setTextColor(COL_YELLOW);
-      canvas.setCursor(10, yPos + 1);
+      uint16_t bg = (currentScreen == SCREEN_EDIT) ? COL_PINK_DARK : COL_ROW_SEL;
+      canvas.fillRoundRect(6, yPos - 4, 228, 26, 9, bg);
+      canvas.drawRoundRect(6, yPos - 4, 228, 26, 9, COL_PINK);
+      canvas.setTextColor(COL_PINK);
+      canvas.setCursor(12, yPos + 1);
       canvas.print(currentScreen == SCREEN_EDIT ? "*" : ">");
     }
     canvas.setTextColor(isSel ? COL_WHITE : COL_GRAY_TEXT);
-    canvas.setCursor(26, yPos + 1);
+    canvas.setCursor(28, yPos + 1);
     canvas.print(labels[idx]);
-    canvas.setTextColor(isSel ? COL_YELLOW : COL_WHITE);
+    canvas.setTextColor(isSel ? COL_BLUSH : COL_WHITE);
     canvas.setCursor(138, yPos + 1);
     canvas.print(values[idx]);
   }
-  // Підвал
   canvas.fillRect(0, 212, 240, 28, COL_PANEL);
   canvas.drawFastHLine(0, 212, 240, COL_BORDER);
   canvas.setTextSize(1);
   if (currentScreen == SCREEN_EDIT)
   {
-    canvas.setTextColor(COL_YELLOW);
+    canvas.setTextColor(COL_PINK);
     canvas.setCursor(8, 222);
     canvas.print("[1] +   [3] -       [2/4] DONE");
   }
@@ -717,7 +779,6 @@ void setup()
   ensureCodec2(profiles[currentProfileIdx].bitrate);
   rawPcm16Buffer = (int16_t *)ps_malloc(MAX_PCM16_SAMPLES * sizeof(int16_t));
   bool allocOk = (rawPcm16Buffer != nullptr);
-  // Виділяємо пам'ять у PSRAM під 10 збережених повідомлень
   for (int i = 0; i < MAX_MESSAGES; i++)
   {
     msgHistory[i].valid = false;
@@ -728,7 +789,7 @@ void setup()
   if (!allocOk)
   {
     canvas.fillScreen(COL_BG);
-    canvas.setTextColor(COL_YELLOW);
+    canvas.setTextColor(COL_PINK);
     canvas.setTextSize(2);
     canvas.setCursor(10, 100);
     canvas.print("PSRAM ERROR!");
@@ -748,7 +809,7 @@ void loop()
 {
   float prevBat = batteryVoltage;
   updateBatteryVoltage();
-  if (currentScreen == SCREEN_HOME && fabsf(batteryVoltage - prevBat) >= 0.02f)
+  if (fabsf(batteryVoltage - prevBat) >= 0.02f)
   {
     updateDisplay();
   }
